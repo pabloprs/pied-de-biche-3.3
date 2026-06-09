@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PIED DE BICHE - HARDCORE</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+        body {
+            background-color: #0c0c0e; color: #aaa; font-family: monospace;
+            display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden;
+        }
+        #game-container {
+            position: relative; width: 800px; height: 450px;
+            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.7); border: 4px solid #222; background: #050505;
+        }
+        canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <canvas id="gameCanvas" width="800" height="450"></canvas>
+</div>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+const GAME_WIDTH = 800;
+const GAME_HEIGHT = 450;
+let LEVEL_WIDTH = 3200;
+
+const STATES = { TITLE: 0, TERMINAL: 1, GAMEPLAY: 2, GAMEOVER: 3, VICTORY: 4 };
+let currentState = STATES.TITLE;
+let keys = {};
+let particles = [];
+let screenShake = 0;
+let camera = { x: 0 };
+
+// --- EFFETS SONORES BRUTS ---
+const AudioEngine = {
+    ctx: null,
+    init() { if (!this.ctx) this.ctx = new (window.AudioContext || window.webkitAudioContext)(); },
+    playJump() {
+        this.init(); if (!this.ctx) return;
+        let osc = this.ctx.createOscillator(); let gain = this.ctx.createGain();
+        osc.connect(gain); gain.connect(this.ctx.destination);
+        osc.type = 'triangle'; osc.frequency.setValueAtTime(120, this.ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(300, this.ctx.currentTime + 0.1);
+        gain.gain.setValueAtTime(0.1, this.ctx.currentTime); gain.gain.linearRampToValueAtTime(0.01, this.ctx.currentTime + 0.1);
+        osc.start(); osc.stop(this.ctx.currentTime + 0.1);
+    },
+    playAttack() {
+        this.init(); if (!this.ctx) return;
+        let osc = this.ctx.createOscillator(); let gain = this.ctx.createGain();
+        osc.connect(gain); gain.connect(this.ctx.destination);
+        osc.type = 'sawtooth'; osc.frequency.setValueAtTime(200, this.ctx.currentTime);
+        osc.frequency.linearRampToValueAtTime(60, this.ctx.currentTime + 0.1);
+        gain.gain.setValueAtTime(0.15, this.ctx.currentTime); gain.gain.linearRampToValueAtTime(0.01, this.ctx.currentTime + 0.1);
+        osc.start(); osc.stop(this.ctx.currentTime + 0.1);
+    },
+    playHit() {
+        this.init(); if (!this.ctx) return;
+        let bufferSize = this.ctx.sampleRate * 0.08; let buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+        let data = buffer.getChannelData(0); for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+        let noise = this.ctx.createBufferSource(); noise.buffer = buffer;
+        let filter = this.ctx.createBiquadFilter(); filter.type = 'bandpass'; filter.frequency.setValueAtTime(400, this.ctx.currentTime);
+        let gain = this.ctx.createGain(); gain.gain.setValueAtTime(0.3, this.ctx.currentTime); gain.gain.linearRampToValueAtTime(0.01, this.ctx.currentTime + 0.08);
+        noise.connect(filter); filter.connect(gain); gain.connect(this.ctx.destination); noise.start();
+    },
+    playDash() {
+        this.init(); if (!this.ctx) return;
+        let osc = this.ctx.createOscillator(); let gain = this.ctx.createGain();
+        osc.connect(gain); gain.connect(this.ctx.destination);
+        osc.type = 'sine'; osc.frequency.setValueAtTime(300, this.ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(100, this.ctx.currentTime + 0.08);
+        gain.gain.setValueAtTime(0.1, this.ctx.currentTime); gain.gain.linearRampToValueAtTime(0.01, this.ctx.currentTime + 0.08);
+        osc.start(); osc.stop(this.ctx.currentTime + 0.08);
+    },
+    playDamage() {
+        this.init(); if (!this.ctx) return;
+        let osc = this.ctx.createOscillator(); let gain = this.ctx.createGain();
+        osc.connect(gain); gain.connect(this.ctx.destination);
+        osc.type = 'sawtooth'; osc.frequency.setValueAtTime(90, this.ctx.currentTime);
+        osc.frequency.linearRampToValueAtTime(40, this.ctx.currentTime + 0.2);
+        gain.gain.setValueAtTime(0.2, this.ctx.currentTime); gain.gain.linearRampToValueAtTime(0.01, this.ctx.currentTime + 0.2);
+        osc.start(); osc.stop(this.ctx.currentTime + 0.2);
+    }
+};
+
+const levels = [
+    { id: 1, name: "ENTREPÔT ABANDONNÉ", locked: false, color: "#333", bg: "#111", enemyType: 'mutant', crates: 4 },
+    { id: 2, name: "SOUTERRAINS DU SECTEUR", locked: false, color: "#222", bg: "#0d0d0d", enemyType: 'infected', crates: 4 }
+];
+let selectedLevelIndex = 0; let currentZone = null;
+let endPortal = { x: 3050, y: 310, w: 40, h: 100 };
+
+function checkCollision(rect1, rect2) {
+    if (!rect1 || !rect2) return false;
+    return rect1.x < rect2.x + rect2.w && rect1.x + rect1.w > rect2.x && rect1.y < rect2.y + rect2.h && rect1.y + rect1.h > rect2.y;
+}
+
+class Crate {
+    constructor(x, y) { this.x = x; this.y = y; this.w = 40; this.h = 40; this.hp = 40; }
+    takeDamage(amount) {
+        this.hp -= amount; screenShake = 4; AudioEngine.playHit();
+        for(let i=0; i<6; i++) particles.push(new Particle(this.x+20, this.y+20, '#855c33', 3, 'scatter')); // Débris de bois
+        if(this.hp <= 0) { for(let i=0; i<12; i++) particles.push(new Particle(this.x+20, this.y+20, '#664422', 4, 'scatter')); }
+    }
+    draw() {
+        ctx.fillStyle = '#2c1d11'; ctx.fillRect(this.x, this.y, this.w, this.h);
+        ctx.strokeStyle = '#543a24'; ctx.lineWidth = 3; ctx.strokeRect(this.x, this.y, this.w, this.h);
+        ctx.beginPath(); ctx.moveTo(this.x+4, this.y+4); ctx.lineTo(this.x+this.w-4, this.y+this.h-4); ctx.stroke();
+    }
+}
+
+class Player {
+    constructor(x, y) {
+        this.w = 24; this.h = 64; 
+        this.x = x; this.y = y; this.vx = 0; this.vy = 0; this.speed = 4.8; this.jumpForce = 12.5; this.gravity = 0.5; this.grounded = false; this.facing = 1;
+        this.hp = 100; this.maxHp = 100; 
+        this.dashCooldown = 0; this.dashTimer = 0; this.dashSpeed = 14;
+        this.isAttacking = false; this.attackTimer = 0; this.runCycle = 0;
+    }
+    update() {
+        if (this.dashCooldown > 0) this.dashCooldown--;
+        if (this.vx !== 0 && this.grounded) this.runCycle += 0.25; else this.runCycle = 0;
+        
+        if (this.dashTimer > 0) {
+            this.dashTimer--; this.vy = 0; this.x += this.dashSpeed * this.facing;
+        } else {
+            if (keys['q'] || keys['a'] || keys['arrowleft']) { this.vx = -this.speed; this.facing = -1; } 
+            else if (keys['d'] || keys['arrowright']) { this.vx = this.speed; this.facing = 1; } 
+            else { this.vx *= 0.6; }
+            this.vy += this.gravity; this.x += this.vx; this.y += this.vy;
+        }
+        if (this.x < camera.x + 10) this.x = camera.x + 10; if (this.x > camera.x + GAME_WIDTH - this.w - 10) this.x = camera.x + GAME_WIDTH - this.w - 10;
+        if (this.isAttacking) { this.attackTimer--; if (this.attackTimer <= 0) this.isAttacking = false; }
+        if (this.y > GAME_HEIGHT) { this.takeDamage(20); this.x = Math.max(80, this.x - 200); this.y = 100; this.vy = 0; }
+    }
+    jump() { if (this.grounded && this.dashTimer <= 0) { this.vy = -this.jumpForce; this.grounded = false; AudioEngine.playJump(); } }
+    dash() { if (this.dashCooldown === 0 && this.dashTimer <= 0) { this.dashTimer = 8; this.dashCooldown = 30; AudioEngine.playDash(); } }
+    attack() {
+        if (!this.isAttacking) {
+            this.isAttacking = true; this.attackTimer = 12; AudioEngine.playAttack();
+            
+            // STRICTOR HITBOX : Portée réaliste du pied-de-biche (65px)
+            let attackRange = 65;
+            let hitBox = { 
+                x: this.facing === 1 ? this.x + this.w : this.x - attackRange, 
+                y: this.y + 10, 
+                w: attackRange, 
+                h: this.h - 10 
+            };
+            
+            // Effet visuel du coup de métal (gris/blanc)
+            particles.push(new Particle(this.facing === 1 ? this.x + this.w + 20 : this.x - 20, this.y + this.h/2, '#dddddd', 12, 'slash', this.facing));
+            
+            enemies.forEach(enemy => { 
+                if (checkCollision(hitBox, enemy)) { 
+                    enemy.takeDamage(40, this.facing); 
+                    screenShake = 6; 
+                    // Étincelles métalliques sur l'impact
+                    for(let i=0; i<5; i++) particles.push(new Particle(enemy.x + enemy.w/2, enemy.y + enemy.h/2, '#ffffff', 2, 'scatter'));
+                } 
+            });
+            
+            for (let i = crates.length - 1; i >= 0; i--) { 
+                if (checkCollision(hitBox, crates[i])) { 
+                    crates[i].takeDamage(40); 
+                    if (crates[i].hp <= 0) crates.splice(i, 1); 
+                } 
+            }
+        }
+    }
+    takeDamage(amount) {
+        if (this.dashTimer > 0) return;
+        this.hp -= amount; screenShake = 10; AudioEngine.playDamage();
+        for (let i=0; i<8; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h/2, '#aa2222', 4, 'blood'));
+        if (this.hp <= 0) currentState = STATES.GAMEOVER;
+    }
+    
+    draw() {
+        let animY = (!this.grounded) ? -2 : (this.vx !== 0 ? Math.sin(this.runCycle)*2 : 0);
+        ctx.save();
+        ctx.translate(this.x + this.w/2, this.y + this.h/2 + animY);
+
+        // Veste en cuir / Combinaison sombre
+        ctx.fillStyle = '#1e1e24'; ctx.fillRect(-9, -16, 18, 32);
+        ctx.fillStyle = '#111113'; ctx.fillRect(-7, 16, 14, 16);
+
+        // Tête / Casque de chantier basique
+        ctx.fillStyle = '#d1cbd1'; ctx.fillRect(-7, -26, 14, 10);
+        ctx.fillStyle = '#ffcc00'; ctx.fillRect(-8, -28, 16, 4); // Casque de protection
+
+        ctx.restore();
+
+        // --- LE VRAI PIED-DE-BICHE EN ACIER ---
+        ctx.save();
+        let weaponX = this.x + this.w/2 + (this.facing * 6);
+        let weaponY = this.y + this.h/2 + animY + 4;
+        ctx.translate(weaponX, weaponY);
+
+        let attackAngle = this.isAttacking 
+            ? (this.facing === 1 ? 1 : -1) * ((this.attackTimer / 12) * 2.5) + (this.facing === 1 ? 1.2 : -1.2)
+            : (this.facing === 1 ? 0.3 : -0.3);
+        ctx.rotate(attackAngle);
+
+        // Rendu métallique réaliste (Gris foncé, pointe argentée)
+        ctx.fillStyle = '#555562'; // Corps de l'outil
+        ctx.fillRect(-2, -24, 4, 28);
+        
+        ctx.fillStyle = '#8a8a98'; // Talon renforcé
+        ctx.fillRect(-2, 2, 4, 4);
+
+        // La griffe incurvée caractéristique (le pied de biche)
+        ctx.fillStyle = '#777785';
+        ctx.beginPath();
+        ctx.moveTo(-2, -24);
+        ctx.lineTo(-10, -30);
+        ctx.lineTo(-13, -26);
+        ctx.lineTo(-2, -18);
+        ctx.closePath();
+        ctx.fill();
+
+        // Le biseau affûté au bout du crochet (métal brillant)
+        ctx.fillStyle = '#c0c0d0';
+        ctx.fillRect(-13, -28, 3, 3);
+
+        ctx.restore();
+    }
+}
+
+class Enemy {
+    constructor(x, y, type) {
+        this.x = x; this.y = y; this.type = type;
+        this.w = 26; this.h = 46; this.hp = 80; this.speed = 1.2;
+        this.vx = this.speed; this.vy = 0; this.attackCooldown = 0;
+    }
+    update(player) {
+        this.vy += 0.5;
+        let diffX = player.x - this.x;
+        this.vx = Math.sign(diffX) * this.speed;
+        
+        this.x += this.vx; this.y += this.vy;
+        
+        if (this.attackCooldown > 0) this.attackCooldown--;
+
+        // COLLISION ENNEMI -> JOUEUR STRICTE
+        if (checkCollision(this, player) && this.attackCooldown === 0) {
+            this.attackCooldown = 45; // Évite les dégâts en boucle infinie
+            if (player.dashTimer <= 0) player.takeDamage(12);
+        }
+    }
+    takeDamage(amount, direction) {
+        this.hp -= amount; this.x += direction * 15; this.vy = -2; AudioEngine.playHit();
+        for(let i=0; i<4; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h/2, '#990000', 3, 'scatter'));
+        if (this.hp <= 0) { 
+            let index = enemies.indexOf(this); 
+            if (index > -1) enemies.splice(index, 1); 
+            for(let i=0; i<12; i++) particles.push(new Particle(this.x+this.w/2, this.y+this.h/2, '#660000', 4, 'blood')); 
+        }
+    }
+    draw() {
+        ctx.fillStyle = '#3a221d'; ctx.fillRect(this.x, this.y, this.w, this.h);
+        ctx.fillStyle = '#ff3333'; ctx.fillRect(this.x + (this.vx > 0 ? 16 : 4), this.y + 6, 6, 6); // Yeux sauvages
+    }
+}
+
+class Particle {
+    constructor(x, y, color, size, type, dir = 1) {
+        this.x = x; this.y = y; this.color = color; this.size = size; this.type = type; this.life = type === 'slash' ? 6 : 20; this.dir = dir;
+        this.vx = (Math.random() - 0.5) * 4; this.vy = (Math.random() - 0.5) * 4;
+    }
+    update() { this.life--; if (this.type !== 'slash') { this.x += this.vx; this.y += this.vy; } }
+    draw() {
+        if (this.type === 'slash') { 
+            ctx.strokeStyle = 'rgba(200, 200, 220, 0.4)'; ctx.lineWidth = 3; 
+            ctx.beginPath(); ctx.arc(this.x, this.y, 35, -Math.PI/3, Math.PI/3, this.dir < 0); ctx.stroke(); 
+        } else { 
+            ctx.fillStyle = this.color; ctx.fillRect(this.x, this.y, this.size, this.size); 
+        }
+    }
+}
+
+let platforms = []; let enemies = []; let crates = [];
+let player = new Player(100, 150);
+
+function initLevel(zone) {
+    currentZone = zone; particles = []; LEVEL_WIDTH = 3200; 
+    platforms = [ { x: 0, y: 410, w: 1200, h: 40 }, { x: 1350, y: 410, w: 1000, h: 40 }, { x: 2450, y: 390, w: 800, h: 60 } ];
+    
+    crates = []; if (zone.crates) { for(let j=0; j<zone.crates; j++) crates.push(new Crate(500 + (j * 450), 370)); }
+    enemies = []; for(let e=0; e<4; e++) enemies.push(new Enemy(700 + (e * 600), 300, zone.enemyType));
+    
+    player.x = 100; player.y = 150; player.vx = 0; player.vy = 0; player.grounded = false; player.hp = player.maxHp; camera.x = 0; endPortal.x = LEVEL_WIDTH - 150;
+}
+
+function gameLoop() {
+    ctx.save(); if (screenShake > 0) { ctx.translate((Math.random() - 0.5) * screenShake, (Math.random() - 0.5) * screenShake); screenShake *= 0.8; if (screenShake < 0.5) screenShake = 0; }
+    switch(currentState) {
+        case STATES.TITLE: drawTitleScreen(); break;
+        case STATES.TERMINAL: drawTerminalScreen(); break;
+        case STATES.GAMEPLAY: updateGameplay(); drawGameplay(); break;
+        case STATES.GAMEOVER: drawEndScreen("GAME OVER", "#aa0000", "VOUS AVEZ ÉCHOUÉ."); break;
+        case STATES.VICTORY: drawEndScreen("ZONE SÉCURISÉE", "#55aa55", "TOUS LES OBJECTIFS SONT ATTEINTS."); break;
+    }
+    ctx.restore(); requestAnimationFrame(gameLoop);
+}
+
+function drawTitleScreen() {
+    ctx.fillStyle = "#0a0a0c"; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+    ctx.fillStyle = "#eee"; ctx.font = "bold 42px monospace"; ctx.textAlign = "center"; ctx.fillText("PROJET : PIED DE BICHE", GAME_WIDTH / 2, 180);
+    ctx.fillStyle = "#666"; ctx.font = "14px monospace"; ctx.fillText("CLIC DROIT : ATTAQUE // SHIFT : ROUULADE-DASH // ESPACE : SAUT", GAME_WIDTH / 2, 250);
+    ctx.fillStyle = "#999"; ctx.fillText("[ APPUYEZ SUR ENTREE POUR LANCER ]", GAME_WIDTH / 2, 340);
+}
+
+function drawTerminalScreen() {
+    ctx.fillStyle = "#050505"; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 20px monospace"; ctx.textAlign = "left"; ctx.fillText("SÉLECTION DE LA ZONE DE NETTOYAGE", 50, 70);
+    for (let i = 0; i < levels.length; i++) {
+        let prefix = (i === selectedLevelIndex) ? " > " : "   ";
+        ctx.fillStyle = (i === selectedLevelIndex) ? "#fff" : "#555"; ctx.fillText(`${prefix}[ZONE 0${levels[i].id}] ${levels[i].name}`, 60, 150 + (i * 40));
+    }
+}
+
+function updateGameplay() {
+    player.update();
+    camera.x = player.x - GAME_WIDTH / 2; if (camera.x < 0) camera.x = 0; if (camera.x > LEVEL_WIDTH - GAME_WIDTH) camera.x = LEVEL_WIDTH - GAME_WIDTH;
+    player.grounded = false;
+
+    platforms.forEach(plat => { if (player.x + player.w > plat.x && player.x < plat.x + plat.w) { if (player.y + player.h >= plat.y && player.y + player.h - player.vy <= plat.y + 12) { player.vy = 0; player.y = plat.y - player.h; player.grounded = true; } } });
+    crates.forEach(crate => {
+        if (checkCollision(player, crate)) {
+            let overlapX = Math.min(player.x + player.w, crate.x + crate.w) - Math.max(player.x, crate.x);
+            let overlapY = Math.min(player.y + player.h, crate.y + crate.h) - Math.max(player.y, crate.y);
+            if (overlapX < overlapY) { if (player.x + player.w/2 < crate.x + crate.w/2) player.x -= overlapX; else player.x += overlapX; } 
+            else { if (player.y + player.h/2 < crate.y + crate.h/2) { player.y -= overlapY; player.vy = 0; player.grounded = true; } else { player.y += overlapY; player.vy = 0; } }
+        }
+    });
+
+    enemies.forEach(enemy => { enemy.update(player); platforms.forEach(plat => { if (enemy.x + enemy.w > plat.x && enemy.x < plat.x + plat.w) { if (enemy.y + enemy.h >= plat.y && enemy.y + enemy.h - enemy.vy <= plat.y + 12) { enemy.vy = 0; enemy.y = plat.y - enemy.h; } } }); });
+
+    for (let i = particles.length - 1; i >= 0; i--) { particles[i].update(); if (particles[i].life <= 0) particles.splice(i, 1); }
+
+    if (checkCollision(player, endPortal)) { currentState = STATES.VICTORY; }
+}
+
+function drawGameplay() {
+    ctx.fillStyle = "#111115"; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+    ctx.save(); ctx.translate(-camera.x, 0);
+
+    platforms.forEach(plat => { ctx.fillStyle = "#25252b"; ctx.fillRect(plat.x, plat.y, plat.w, plat.h); });
+    crates.forEach(c => c.draw());
+    
+    ctx.fillStyle = "rgba(100, 255, 100, 0.1)"; ctx.fillRect(endPortal.x, endPortal.y, endPortal.w, endPortal.h);
+
+    enemies.forEach(enemy => enemy.draw()); player.draw(); particles.forEach(p => p.draw());
+    ctx.restore();
+
+    // Interface Santé brute
+    ctx.fillStyle = "#222"; ctx.fillRect(20, 20, 200, 16);
+    ctx.fillStyle = "#aa2222"; ctx.fillRect(20, 20, (player.hp / player.maxHp) * 200, 16);
+    ctx.fillStyle = "#fff"; ctx.font = "12px monospace"; ctx.fillText(`VIE: ${player.hp}%`, 25, 33);
+}
+
+function drawEndScreen(title, titleColor, subtitle) {
+    ctx.fillStyle = "rgba(10,10,12,0.95)"; ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+    ctx.fillStyle = titleColor; ctx.font = "bold 40px monospace"; ctx.textAlign = "center"; ctx.fillText(title, GAME_WIDTH / 2, 190);
+    ctx.fillStyle = "#999"; ctx.font = "14px monospace"; ctx.fillText(subtitle, GAME_WIDTH / 2, 240);
+    ctx.fillStyle = "#fff"; ctx.fillText("[ ENTRER POUR RETOURNER AU MENU ]", GAME_WIDTH / 2, 330);
+}
+
+window.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('mousedown', e => { if (currentState === STATES.GAMEPLAY && e.button === 2) player.attack(); });
+window.addEventListener('keydown', e => {
+    if (!e.key) return; let key = e.key.toLowerCase(); keys[key] = true;
+    if (currentState === STATES.TITLE && e.key === 'Enter') { AudioEngine.init(); currentState = STATES.TERMINAL; }
+    else if (currentState === STATES.TERMINAL) {
+        if (key === 'z' || key === 'w' || e.key === 'ArrowUp') selectedLevelIndex = (selectedLevelIndex - 1 + levels.length) % levels.length;
+        if (key === 's' || e.key === 'ArrowDown') selectedLevelIndex = (selectedLevelIndex + 1) % levels.length;
+        if (e.key === 'Enter') { initLevel(levels[selectedLevelIndex]); currentState = STATES.GAMEPLAY; }
+    } else if (currentState === STATES.GAMEPLAY) {
+        if (key === 'z' || key === 'w' || e.key === ' ' || e.key === 'ArrowUp') player.jump();
+        if (e.key === 'Shift') player.dash();
+    } else if ((currentState === STATES.GAMEOVER || currentState === STATES.VICTORY) && e.key === 'Enter') currentState = STATES.TERMINAL;
+});
+window.addEventListener('keyup', e => { if(e.key) keys[e.key.toLowerCase()] = false; });
+
+gameLoop();
+</script>
+</body>
+</html>
